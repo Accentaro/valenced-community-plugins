@@ -10,14 +10,10 @@ import React from 'react'
 import * as Native from 'react-native'
 import { computeGuildDockSpecs } from './data'
 import { patchFocusMenu } from './focus'
+import { getLeftPanelChildren, replaceLeftPanelChildren } from './left-panel'
 import SettingsComponent, { DefaultSettings } from './settings'
 import { createServerDrawer, DOCK_REST_OFFSET } from './surface'
 import type * as t from './types'
-
-const nativeDockOwnsPanel = () =>
-	!!lookupModuleWithImportedPath<Record<symbol, boolean>>(
-		'components_native/MainChannels.tsx',
-	)[0]?.[Symbol.for('dev.benjii.tabsv2.guildDock')]
 
 type NativeComponent = (props: Record<string, unknown>) => React.ReactNode
 
@@ -32,9 +28,6 @@ let reportError: (error: unknown) => void
 export default plugin<{ jsonStorage: t.ServerDrawerPreferences }>({
 	jsonStorage: { load: true, default: DefaultSettings },
 	SettingsComponent,
-	stop({ plugin }) {
-		plugin.requireReload()
-	},
 	start({ cleanup, jsonStorage, plugin }) {
 		if (plugin.startedLate) {
 			plugin.requireReload()
@@ -42,6 +35,11 @@ export default plugin<{ jsonStorage: t.ServerDrawerPreferences }>({
 		}
 		reportError = error => plugin.reportError(error)
 		patchFocusMenu(cleanup)
+		// Read the legacy Tabs V2 ownership flag from the already resolved module.
+		// Tabs V2 can toggle this flag while the drawer is running.
+		const dockKey = Symbol.for('dev.benjii.tabsv2.guildDock')
+		let mainChannels: Record<symbol, boolean> | undefined
+		const nativeDockOwnsPanel = () => !!mainChannels?.[dockKey]
 		const abort = new AbortController()
 		cleanup(() => abort.abort())
 		cleanup(
@@ -142,12 +140,15 @@ export default plugin<{ jsonStorage: t.ServerDrawerPreferences }>({
 			)
 
 		cleanup(
-			getModuleWithImportedPath<{
-				default: {
-					type: NativeComponent
-				}
-			}>('components_native/MainChannels.tsx', module => {
+			getModuleWithImportedPath<
+				{
+					default: {
+						type: NativeComponent
+					}
+				} & Record<symbol, boolean>
+			>('components_native/MainChannels.tsx', module => {
 				if (abort.signal.aborted) return
+				mainChannels = module
 				let Panel: React.ComponentType<{ element: t.NativePanel }> | undefined
 				let failed = false
 				const initialize = (element: React.ReactNode) => {
@@ -319,6 +320,9 @@ export default plugin<{ jsonStorage: t.ServerDrawerPreferences }>({
 			}),
 		)
 	},
+	stop({ plugin }) {
+		plugin.requireReload()
+	},
 })
 
 export function reportActionFailure(operation: string, error: unknown): void {
@@ -336,34 +340,33 @@ export function transformLeftPanelContent(
 	dockHeight: number,
 	focused = false,
 ) {
-	const [, content] = rendered.props.children
-	return React.cloneElement(rendered, {
-		children: [
-			// Native children have initialized before this replacement mounts.
-			null,
-			React.cloneElement(content, {
-				style: [
-					content.props.style,
-					focused && { filter: [{ blur: 12 }] },
-					{
-						bottom: dockHeight,
-						left: 0,
-						right: 0,
-						width: '100%',
-						borderLeftWidth: 0,
-					},
-				],
-			}),
-			dock,
-		],
-	})
+	const panel = getLeftPanelChildren(rendered)
+	if (!panel) return rendered
+	const [, content] = panel.children
+	return replaceLeftPanelChildren(rendered, panel.layer, [
+		// Native children have initialized before this replacement mounts.
+		null,
+		React.cloneElement(content, {
+			style: [
+				content.props.style,
+				focused &&
+					Native.Platform.OS === 'android' && { filter: [{ blur: 12 }] },
+				{
+					bottom: dockHeight,
+					left: 0,
+					right: 0,
+					width: '100%',
+					borderLeftWidth: 0,
+				},
+			],
+		}),
+		dock,
+	])
 }
 
 function isNativePanel(element: React.ReactNode): element is t.NativePanel {
 	return (
 		React.isValidElement<{ children?: React.ReactNode }>(element) &&
-		Array.isArray(element.props.children) &&
-		element.props.children.length === 2 &&
-		React.isValidElement(element.props.children[1])
+		getLeftPanelChildren(element) !== undefined
 	)
 }
